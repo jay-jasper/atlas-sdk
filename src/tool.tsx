@@ -1,8 +1,9 @@
 // 工具的入口：Atlas 叫它执行哪条命令，它就执行或者显示哪个界面。
-import { effect, host, keymap, mount, type JSX, signal, untracked, View } from "nsh";
-import { Window } from "nsh/desktop";
+import { effect, host, keymap, mount, type JSX, type Signal, signal, untracked, View } from "nsh";
+import { Window, type WindowRef } from "nsh/desktop";
 import { frame } from "./frame";
-import { AtlasError, call, colors, loadSettings, post } from "./host";
+import { AtlasError, call, colors, loadSettings, look, post, say } from "./host";
+import { openSettings, setOpener, SettingsPage } from "./Settings";
 
 /** 一件能做的事。第一件是按回车做的。 */
 export interface Action {
@@ -22,6 +23,8 @@ export interface Input {
   files?: string[];
   /** 自己用 `openCommand` 打开时带的。 */
   id?: string;
+  /** 用户在搜索框右边填的，按清单里 `arguments` 的编号；没填的没有。 */
+  args?: Record<string, string>;
 }
 
 /** 界面要 Atlas 画的部分。 */
@@ -46,7 +49,58 @@ export interface Command {
   view?: (input: Input) => JSX.Element;
   /** 只执行。 */
   run?: (input: Input) => unknown;
+  /** 打开自己的大窗口，清单里 `mode` 写 `window`。已经开着就拿到最前面；带了内容才重新打开。 */
+  window?: DeskWindow;
 }
+export interface DeskWindow {
+  title: () => string;
+  width?: number;
+  height?: number;
+  minWidth?: number;
+  minHeight?: number;
+  view: (input: Input) => JSX.Element;
+}
+
+const desks = new Map<string, { ref: WindowRef; input: Signal<{ input: Input; n: number }> }>();
+function openDesk(id: string, desk: DeskWindow, input: Input): void {
+  const open = desks.get(id);
+  if (open) {
+    if (Object.keys(input).length) open.input.update(({ n }) => ({ input, n: n + 1 }));
+    return open.ref.focus();
+  }
+  const given = signal({ input, n: 0 });
+  const ref = Window.open(
+    () => {
+      try {
+        keymap.bind("mod+w", () => ref.close(), { when: "always", scope: "window" });
+      } catch (error) {
+        console.warn(String(error)); // 系统自己会处理
+      }
+      return <Each of={[given()]} key={(g) => g.n}>{(g) => desk.view(g().input)}</Each>;
+    },
+    {
+      id: `desk-${id}`, title: desk.title(), defaultSize: { width: desk.width ?? 980, height: desk.height ?? 660 }, minSize: { width: desk.minWidth ?? 720, height: desk.minHeight ?? 460 },
+      restoreBounds: true, defaultPosition: "center", titleBar: { style: "hidden", height: 52, controlsOffset: { x: 19, y: 19 } }, backdrop: "sidebar",
+    },
+  );
+  desks.set(id, { ref, input: given });
+  post("ui.window", { open: true });
+  ref.on("close", () => {
+    desks.delete(id);
+    post("ui.window", { open: desks.size > 0 });
+  });
+  ref.focus();
+}
+
+let known: Record<string, Command> = {};
+/**
+ * 打开自己的一个大窗口。用户点了工具自己的小窗（例如一直开着的桌面小条）时用它：
+ * 那时 Atlas 不知道用户刚用过这个工具，`openCommand` 会被挡下。只在用户点了以后用，不要自己弹出来。
+ */
+export const openWindow = (command: string, input: Input = {}) => {
+  const desk = known[command]?.window;
+  if (desk) openDesk(command, desk, input);
+};
 
 const query = signal("");
 /** 用户在 Atlas 输入框里打的字。 */
@@ -101,10 +155,13 @@ export async function perform(run: () => unknown): Promise<void> {
 
 /**
  * 登记全部命令。每个工具只调用一次。
- * `custom` 执行用户自己做的命令，见 `commands.save`。
+ * `custom` 执行用户自己做的命令，见 `commands.save`；有 `arguments` 的，填的在 `input.args` 里。
  * `start` 在读到设置以后执行一次，后台工具在这里开始工作；里面可以用 `effect` 跟着设置变。
+ * `own` 打开工具自己做的设置界面，例如 `() => openWindow("library", { id: "settings" })`；没写就用 `SettingsPage`。
  */
-export function tool(commands: Record<string, Command>, start?: () => void, custom?: (id: string) => unknown): void {
+export function tool(commands: Record<string, Command>, start?: () => void, custom?: (id: string, input: Input) => unknown, own?: () => unknown): void {
+  known = commands;
+  setOpener(own ?? (() => openDesk("settings", { title: () => say("样子和设置", "Look and settings"), width: 580, height: 640, minWidth: 480, minHeight: 420, view: () => <SettingsPage /> }, {})));
   const loaded = signal(false);
   const settings = loadSettings().catch((error: unknown) => console.warn(String(error))).then(() => loaded.set(true));
   const showing = signal<{ id: string; input: Input; n: number } | null>(null);
@@ -114,13 +171,18 @@ export function tool(commands: Record<string, Command>, start?: () => void, cust
     await settings;
     const { command, input } = event as { command: string; input: Input | null };
     const found = commands[command];
-    if (!found) return void perform(() => custom?.(command));
+    if (!found) return void perform(() => custom?.(command, input ?? {}));
+    if (found.window) return void perform(() => openDesk(command, found.window!, input ?? {}));
     if (!found.view) return void perform(() => found.run?.(input ?? {}));
     query.set("");
     onKey = undefined;
     early = [];
     onBack = undefined;
     showing.set({ id: command, input: input ?? {}, n: ++n });
+  });
+  host.on("configure", async () => {
+    await settings;
+    await perform(openSettings);
   });
   host.on("query", (event) => query.set((event as { text: string }).text));
   host.on("key", (event) => {
@@ -166,7 +228,7 @@ export function tool(commands: Record<string, Command>, start?: () => void, cust
       if (search === false && first) keymap.bind("mod+enter", () => void perform(first.run), { when: "always", scope: "app" });
     });
     return (
-      <View style={{ flex: 1, paddingTop: frame()?.top ?? 0 }}>
+      <View class={look().font} style={{ flex: 1, paddingTop: frame()?.top ?? 0 }}>
         <Each of={showing() ? [showing()!] : []} key={(s) => s.n}>
           {(s) => commands[s().id]!.view!(s().input)}
         </Each>
